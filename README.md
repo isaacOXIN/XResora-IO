@@ -15,6 +15,22 @@ XResora IO combines Real-ESRGAN, FFmpeg and a bilingual queue interface. Process
 - Russian and English interface.
 - Window position, monitor, size and maximized/fullscreen state are remembered between launches.
 
+## Before / after
+
+Original 640×360 versus XResora IO 3840×2160 (24 FPS), synchronized at the same timestamps. The GIFs are resized for display.
+
+**City at night**
+
+![Original vs XResora IO, Car](examples/car-comparison.gif)
+
+[View full-resolution comparison PNG](examples/car-comparison.png)
+
+**Autumn forest**
+
+![Original vs XResora IO, Fox](examples/fox-comparison.gif)
+
+[View full-resolution comparison PNG](examples/fox-comparison.png)
+
 ## Download
 
 Use the GitHub **Releases** tab for ready-to-run Windows x64 builds. Windows 10/11 x64 is the intended target. Unpack the release if it is a ZIP and run XResora-IO-Windows-x64.exe. Python does not need to be installed. AI requires a compatible Vulkan graphics driver; NVIDIA hardware encoding depends on NVENC compatibility. Conventional CPU processing is available without a Vulkan GPU. Unsigned executables can trigger a Windows SmartScreen warning; verify their provenance and checksum.
