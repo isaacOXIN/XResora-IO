@@ -19,17 +19,11 @@ XResora IO combines Real-ESRGAN, FFmpeg and a bilingual queue interface. Process
 
 Original 640×360 versus XResora IO 3840×2160 (24 FPS), synchronized at the same timestamps. The GIFs are resized for display.
 
-**City at night**
-
-![Original vs XResora IO, Car](car-comparison.gif)
-
-[View full-resolution comparison PNG](car-comparison.png)
-
-**Autumn forest**
-
-![Original vs XResora IO, Fox](fox-comparison.gif)
-
-[View full-resolution comparison PNG](fox-comparison.png)
+| City at night | Autumn forest |
+|:---:|:---:|
+| ![Car animated comparison](car-comparison.gif) | ![Fox animated comparison](fox-comparison.gif) |
+| [![Car still comparison](car-comparison.png)](car-comparison.png) | [![Fox still comparison](fox-comparison.png)](fox-comparison.png) |
+| [Open full-resolution PNG](car-comparison.png) | [Open full-resolution PNG](fox-comparison.png) |
 
 ## Download
 
