@@ -831,6 +831,8 @@ class App:
         self.defaults["codec"]="H.264 CPU (совместимый)" if getattr(core,"AUTO_ASSIGNMENTS",{}).get("codec","GPU")=="CPU" else CODECS[0]
         self.vars={k:(tk.IntVar(value=v) if isinstance(v,int) else tk.StringVar(value=v))
                    for k,v in self.defaults.items()}
+        self.codec_family=tk.StringVar(value="H.265" if "265" in self.vars["codec"].get() else "H.264")
+        self.vars["codec"].trace_add("write",lambda *_:self.codec_family.set("H.265" if "265" in self.vars["codec"].get() else "H.264"))
         self.assign_vars={k:tk.StringVar(value=getattr(core,"AUTO_ASSIGNMENTS",{}).get(k,"GPU")) for k in ("scale","sharp","denoise")}
         self.output=tk.StringVar(); self.selection_text=tk.StringVar(value="Настройки для новых видео")
         self.status=tk.StringVar(value="Добавьте видео для обработки")
@@ -878,7 +880,7 @@ class App:
         grid=tk.Frame(settings,bg=CARD);grid.pack(fill="x",padx=18,pady=(0,6))
         for i in range(4):grid.columnconfigure(i,weight=1,uniform="params")
         specs=[("Обработка","mode",(self.core.MODES if getattr(self.core,"GPU_AVAILABLE",True) else (self.core.MODES[2],)),"GPU"),("Разрешение","size",self.core.SIZES,"GPU"),
-               ("Кодек","codec",getattr(self.core,"CODECS",CODECS),"GPU"),("Частота кадров","fps",self.core.FPS_OPTIONS,"CPU")]
+               ("Кодек","codec",("H.264","H.265"),"GPU"),("Частота кадров","fps",self.core.FPS_OPTIONS,"CPU")]
         for i,(title,key,values,badge) in enumerate(specs):
             f=tk.Frame(grid,bg=CARD);f.grid(row=0,column=i,sticky="ew",padx=(0,10 if i<3 else 0))
             b=tk.Frame(f,bg=CARD);b.pack(fill="x",pady=(0,4))
@@ -887,7 +889,9 @@ class App:
             self.badges[key].pack(side="right")
             self.add_lock(b,key)
             if key in ("size","codec"):self.badges[key].bind("<Button-1>",lambda e,k=key:self.toggle_assignment(k))
-            choice(f,self.vars[key],values,self.on_codec_choice if key=="codec" else self.update_badges).pack(fill="x")
+            widget=choice(f,self.codec_family if key=="codec" else self.vars[key],values,self.on_codec_choice if key=="codec" else self.update_badges)
+            if key=="codec":self.codec_selector=widget
+            widget.pack(fill="x")
         sliders=tk.Frame(settings,bg=CARD);sliders.pack(fill="x",padx=18,pady=(4,4))
         for i in range(3):sliders.columnconfigure(i,weight=1,uniform="sliders")
         for i,(title,key) in enumerate((("Чёткость","sharp"),("Шумоподавление","denoise"),("Зерно","grain"))):
@@ -965,7 +969,7 @@ class App:
     def wheel(self,event):
         self.canvas.yview_scroll(int(-event.delta/120),"units")
     def add_lock(self,parent,key):
-        if key not in ("mode","size","fps","grain"):return
+        if key not in ("mode","size","fps","grain","codec"):return
         icon=tk.Canvas(parent,width=18,height=18,bg=CARD,highlightthickness=0,bd=0,cursor="arrow")
         icon.pack(side="right",padx=(0,3))
         self.locks[key]=icon
@@ -995,9 +999,9 @@ class App:
         if preset in ("Всё на CPU","CPU"):
             return {k:"CPU" for k in self.assign_vars}
         return {k:v.get() for k,v in self.assign_vars.items()}
-    def codec_to(self,target):
+    def codec_to(self,target,family=None):
         if not getattr(self.core,"NVENC_AVAILABLE",True):target="CPU"
-        hevc="265" in self.vars["codec"].get()
+        hevc="265" in (family or self.vars["codec"].get())
         self.vars["codec"].set(("H.265 HEVC NVIDIA" if hevc else "H.264 NVIDIA") if target=="GPU" else ("H.265 HEVC CPU" if hevc else "H.264 CPU (совместимый)"))
     def on_device_choice(self):
         preset=self.vars["device"].get()
@@ -1012,7 +1016,8 @@ class App:
         for k,v in assignments.items():self.assign_vars[k].set(v)
         self.vars["device"].set("Своё")
     def on_codec_choice(self):
-        self.make_manual();self.update_badges()
+        self.codec_to("CPU" if "CPU" in self.vars["codec"].get() else "GPU",self.codec_family.get())
+        self.update_badges()
     def editable(self,t):
         return bool(t and (t.state in ("waiting","done") or (t.state in ("cancelled","error","stopped") and Path(t.src).is_file())))
     def toggle_assignment(self,key):
@@ -1050,9 +1055,9 @@ class App:
         for key,w in self.badges.items():
             kind=actual.get(key,"CPU")
             editable=key in ("codec","sharp","denoise") or (key=="size" and not ai and self.vars["size"].get()!=self.core.SIZES[0])
-            editable=editable and (not self.selected or self.editable(self.selected))
+            editable=editable and (not self.selected or self.editable(self.selected)) and (key!="codec" or getattr(self.core,"NVENC_AVAILABLE",True))
             w.configure(text=kind,fg=GREEN if kind=="GPU" else CPU_BLUE,cursor="hand2" if editable else "arrow")
-            self.paint_lock(key,key in ("fps","grain") or (ai and key in ("mode","size")),GREEN if kind=="GPU" else CPU_BLUE)
+            self.paint_lock(key,key in ("fps","grain") or (ai and key in ("mode","size")) or (key=="codec" and not getattr(self.core,"NVENC_AVAILABLE",True)),GREEN if kind=="GPU" else CPU_BLUE)
     def values(self):
         v={k:x.get() for k,x in self.vars.items()}
         v["assignments"]=self.resolved_assignments()
@@ -1238,9 +1243,17 @@ class App:
     def row_action(self,t):
         if t.state=="done":self.open_folder(t)
         elif t is self.active:self.cancel_task(t)
+    def retryable(self,t):
+        return t.state in ("cancelled","stopped","error") and Path(t.src).is_file()
+    def reset_for_retry(self,t):
+        t.state="waiting";t.pct=0;t.phase="В очереди";t.result=""
+        t.chosen_device="";t.measured_assignments.clear();t.eta.reset();t.frames_done=0;t.frames_total=""
+        self.refresh(t)
     def start(self):
         if self.active or self.running or self.frame_busy:return
         if not self.apply(True):return
+        for t in self.tasks:
+            if self.retryable(t):self.reset_for_retry(t)
         self.running=True;self.next_task()
     def next_task(self):
         if not self.running or self.active:return
@@ -1264,7 +1277,7 @@ class App:
             except self.core.Cancelled:
                 self.events.put((t,"cancel","Остановлено"))
             except Exception as e:
-                self.events.put((t,"error",str(e)))
+                self.events.put((t,"cancel" if getattr(getattr(job,"cancelled",None),"is_set",lambda:False)() else "error",str(e)))
         threading.Thread(target=work,daemon=True).start()
     def cancel_selected(self):
         self.cancel_task(self.selected)
@@ -1309,7 +1322,7 @@ class App:
                             if t is self.selected:self.update_badges()
                     if len(v)<140:t.phase=v
                 elif kind in ("done","cancel","error"):
-                    paused=kind=="cancel" and t is self.pause_task
+                    paused=kind!="done" and t is self.pause_task
                     t.state="waiting" if paused else {"done":"done","cancel":"cancelled","error":"error"}[kind]
                     if kind=="done":t.result=v;t.pct=100;t.phase="Готово"
                     elif paused:
@@ -1352,7 +1365,7 @@ class App:
         self.frame_btn.enable(not self.frame_canceling and (self.frame_busy or bool(t and Path(t.src).is_file() and not self.running and not self.active)))
         self.open_btn.enable(bool(t and t.result and Path(t.result).exists()))
         self.stop_btn.enable(bool(self.running or self.active))
-        self.start_btn.enable(not self.running and not self.active and not self.frame_busy and any(x.state=="waiting" for x in self.tasks))
+        self.start_btn.enable(not self.running and not self.active and not self.frame_busy and any(x.state=="waiting" or self.retryable(x) for x in self.tasks))
         self.update_badges()
         total=len(self.tasks);done=sum(x.state=="done" for x in self.tasks)
         self.queue_status.set(f"{total} видео   •   {done} готово")

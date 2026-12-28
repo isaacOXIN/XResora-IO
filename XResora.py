@@ -177,7 +177,7 @@ def calibrate_defaults():
 AUTO_ASSIGNMENTS=calibrate_defaults()
 def nvenc_available():
     try:
-        r=subprocess.run([FFMPEG,"-hide_banner","-loglevel","error","-f","lavfi","-i","color=size=64x64:duration=0.1","-frames:v","1","-c:v","h264_nvenc","-f","null","-"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=HIDE,timeout=8)
+        r=subprocess.run([FFMPEG,"-hide_banner","-loglevel","error","-f","lavfi","-i","color=size=640x360:duration=0.1","-frames:v","1","-c:v","h264_nvenc","-f","null","-"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=HIDE,timeout=8)
         return r.returncode==0
     except Exception:return False
 NVENC_AVAILABLE=nvenc_available()
@@ -213,9 +213,19 @@ class Job:
                 if p.poll() is None:
                     try:p.wait(timeout=3)
                     except subprocess.TimeoutExpired:p.kill()
-    def run_capture(self,cmd,cwd=None):
+    def run_capture(self,cmd,cwd=None,on_tick=None):
         p=self.launch(cmd,cwd=cwd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
-        output=p.communicate()[0].decode("utf-8","replace")
+        if on_tick is None:
+            raw=p.communicate()[0]
+        else:
+            while True:
+                try:
+                    raw=p.communicate(timeout=.25)[0]
+                    break
+                except subprocess.TimeoutExpired:
+                    if not self.cancelled.is_set():on_tick()
+            if not self.cancelled.is_set() and not p.returncode:on_tick()
+        output=raw.decode("utf-8","replace")
         self.check()
         if p.returncode:raise RuntimeError("Ошибка процесса:\n"+output[-2800:])
         return output
@@ -434,7 +444,22 @@ class Job:
                     if not names:break
                     cmd=[ENGINE,"-i",inp,"-o",out,"-n","realesrgan-x4plus","-s","4","-t","256","-m","models","-g","0","-j","1:1:1","-f","png"]
                     self.progress(min(.98,count/total) if total else 0,f"Real-ESRGAN: {count}/{total or '?'} frames; processing batch {len(names)}...")
-                    batch_start=time.monotonic();result=self.run_capture(cmd,cwd=ENGINE.parent)
+                    completed=set()
+                    def report_batch():
+                        for name in names:
+                            if name in completed:continue
+                            try:
+                                with (out/name).open("rb") as frame:
+                                    frame.seek(-12,2)
+                                    if frame.read()!=b"\x00\x00\x00\x00IEND\xaeB\x60\x82":continue
+                            except OSError:continue
+                            completed.add(name)
+                        current=count+len(completed)
+                        if current>report_batch.last:
+                            report_batch.last=current
+                            self.progress(min(.98,current/total) if total else 0,f"Real-ESRGAN: {current}/{total or '?'} frames")
+                    report_batch.last=count
+                    batch_start=time.monotonic();result=self.run_capture(cmd,cwd=ENGINE.parent,on_tick=report_batch)
                     batch_seconds=time.monotonic()-batch_start
                     if enc is None:
                         n=max(1,min(8,len(names),48*1024*1024//(ow*oh*3)))
