@@ -1,6 +1,6 @@
 # XResora IO
 
-Local video enhancement and upscaling, by Isaac Oxin.
+Local video enhancement and upscaling, by isaacOXIN.
 
 XResora IO combines Real-ESRGAN, FFmpeg and a bilingual queue interface. Processing is performed locally; no video upload to cloud services is required.
 
@@ -18,8 +18,6 @@ XResora IO combines Real-ESRGAN, FFmpeg and a bilingual queue interface. Process
 ## Download
 
 Use the GitHub **Releases** tab for ready-to-run Windows x64 builds. Windows 10/11 x64 is the intended target. Unpack the release if it is a ZIP and run XResora-IO-Windows-x64.exe. Python does not need to be installed. AI requires a compatible Vulkan graphics driver; NVIDIA hardware encoding depends on NVENC compatibility. Conventional CPU processing is available without a Vulkan GPU. Unsigned executables can trigger a Windows SmartScreen warning; verify their provenance and checksum.
-
-The macOS source/build kit is in the macos directory. The macOS build has not yet been verified on a physical Mac; see its platform notes. The included manual GitHub Actions workflow can build unsigned, architecture-specific artifacts on macOS runners.
 
 ## Build on Windows
 
