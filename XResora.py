@@ -8,11 +8,12 @@ from PIL import Image
 ROOT = pathlib.Path(__file__).resolve().parent
 ENGINE = ROOT / "engine" / "realesrgan-ncnn-vulkan.exe"
 MODELS = ROOT / "engine" / "models"
+DML_MODELS = ROOT / "directml_models"
 TMP = pathlib.Path(tempfile.gettempdir()) / "XResora IO" / "work"
 FFMPEG = str(ROOT/"tools"/"ffmpeg.exe") if (ROOT/"tools"/"ffmpeg.exe").is_file() else (shutil.which("ffmpeg") or "ffmpeg")
 FFPROBE = str(ROOT/"tools"/"ffprobe.exe") if (ROOT/"tools"/"ffprobe.exe").is_file() else (shutil.which("ffprobe") or "ffprobe")
 HIDE = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-MODES = ("ИИ — чёткие детали", "ИИ — бережный", "Быстро — чёткость (без ИИ)")
+MODES = ("ИИ — чёткие детали", "ИИ — бережный", "Быстро — чёткость (без ИИ)", "ИИ — быстро")
 DEFAULT_DEVICE = "\u0410\u0432\u0442\u043e"
 GPU_PRESET="\u0412\u0441\u0451 \u043d\u0430 GPU"
 CPU_PRESET="\u0412\u0441\u0451 \u043d\u0430 CPU"
@@ -81,6 +82,27 @@ def rate_filter(source,target,duration):
     if duration>0:vf+=f",trim=duration={duration:.6f},setpts=PTS-STARTPTS"
     return vf
 class Cancelled(Exception): pass
+class DirectMLBackendError(RuntimeError): pass
+
+class RetryJobTempDirectory(tempfile.TemporaryDirectory):
+    """Wait briefly for Windows child/AV file handles after cancellation."""
+    def __init__(self,*args,log=lambda *_:None,**kwargs):
+        self.log=log;super().__init__(*args,**kwargs)
+    def cleanup(self):
+        for attempt in range(8):
+            try:super().cleanup();return
+            except OSError:
+                if attempt==7:raise
+                time.sleep(.15)
+    def __exit__(self,exc_type,exc,tb):
+        try:self.cleanup()
+        except OSError as cleanup_error:
+            # A locked temporary file must not convert a user cancellation
+            # into a failed render. Keep the original error if cleanup loses.
+            if exc_type is not None:self.log(f"Temporary cleanup deferred: {cleanup_error}")
+            else:raise
+        return False
+
 
 def info(path):
     p = subprocess.run([FFPROBE, "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
@@ -102,6 +124,22 @@ def dims(w,h,choice):
     target={"Исходное разрешение":long,"x2 (до 4K)":min(max(long, min(long*2,3840)),3840),"1080p":1920,"1440p":2560,"4K":3840}[choice]
     def even(x):return max(2,round(x/2)*2)
     return even(w*target/long),even(h*target/long)
+
+def select_neural_model(w,h,ow,oh,fast=False):
+    # Native 2x restores the image at the requested scale without a 4x intermediate.
+    # Use the original 4x on odd input dimensions, or if the optional 2x model is absent.
+    if fast:
+        if ow==w*2 and oh==h*2 and all((MODELS/("realesr-general-x2box-v3"+ext)).is_file() for ext in (".bin",".param")):
+            name,scale="realesr-general-x2box-v3",2
+        else:
+            name,scale="realesr-general-x4v3",4
+    elif w%2==0 and h%2==0 and ow<=w*2 and oh<=h*2 and all((MODELS/("realesrgan-x2plus"+ext)).is_file() for ext in (".bin",".param")):
+        name,scale="realesrgan-x2plus",2
+    else:
+        name,scale="realesrgan-x4plus",4
+    if not all((MODELS/(name+ext)).is_file() for ext in (".bin",".param")):
+        raise RuntimeError("Model files missing: "+name)
+    return name,scale
 
 def unique(path):
     path=pathlib.Path(path)
@@ -159,16 +197,9 @@ def calibrate_defaults():
         tc=measure(cf,cg);tg=measure(gf,gg)
         # Favor GPU when timings are close, since it frees CPU cycles.
         result[key]="GPU" if tg<=tc*1.12 and math.isfinite(tg) else "CPU"
-    def codec_time(codec):
-        cmd=[FFMPEG,"-hide_banner","-loglevel","error","-f","lavfi","-i","testsrc2=size=1920x1080:rate=24:duration=2","-an"]+encoder_args(codec)+["-f","null","-"]
-        t=time.monotonic()
-        try:
-            r=subprocess.run(cmd,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=HIDE,timeout=20)
-            return time.monotonic()-t if r.returncode==0 else float("inf")
-        except Exception:return float("inf")
-    tc=codec_time("H.264 CPU (\u0441\u043e\u0432\u043c\u0435\u0441\u0442\u0438\u043c\u044b\u0439)")
-    tg=codec_time("H.264 NVIDIA") if "NVIDIA" in GPU_NAME.upper() else float("inf")
-    result["codec"]="GPU" if math.isfinite(tg) and tg<=tc*1.5 else "CPU"
+    # NVENC availability is tested below. Startup-time microbenchmarks can
+    # choose CPU on short synthetic clips even when NVENC wins for long jobs.
+    result["codec"]="GPU" if "NVIDIA" in GPU_NAME.upper() else "CPU"
     try:
         TMP.mkdir(parents=True,exist_ok=True)
         cache.write_text(json.dumps({"hardware":stamp,"assignments":result}),encoding="utf-8")
@@ -181,7 +212,7 @@ def nvenc_available():
         return r.returncode==0
     except Exception:return False
 NVENC_AVAILABLE=nvenc_available()
-if not NVENC_AVAILABLE:AUTO_ASSIGNMENTS["codec"]="CPU"
+AUTO_ASSIGNMENTS["codec"]="GPU" if NVENC_AVAILABLE else "CPU"
 CODECS=("H.264 NVIDIA","H.265 HEVC NVIDIA","H.264 CPU (\u0441\u043e\u0432\u043c\u0435\u0441\u0442\u0438\u043c\u044b\u0439)","H.265 HEVC CPU") if NVENC_AVAILABLE else ("H.264 CPU (\u0441\u043e\u0432\u043c\u0435\u0441\u0442\u0438\u043c\u044b\u0439)","H.265 HEVC CPU")
 
 
@@ -293,6 +324,28 @@ class Job:
         self.report_balance(tc,tg,chosen)
         self.log(f"Assignment: scale=GPU sharp={chosen} denoise={chosen} fps=CPU grain=CPU")
         return (cf,False) if chosen=="CPU" else (gf,True)
+    def directml_session(self,w,h,scale):
+        self.check()
+        if os.environ.get("XRESORA_DISABLE_DIRECTML")=="1":raise DirectMLBackendError("DirectML disabled for comparison")
+        try:
+            from directml_compact import DirectMLCompact
+            session=DirectMLCompact(DML_MODELS,w,h,scale,device_id=0)
+        except Cancelled:raise
+        except Exception as exc:
+            self.check();raise DirectMLBackendError(str(exc)) from exc
+        try:self.check()
+        except Cancelled:
+            session.close();raise
+        return session
+    def directml_rgb(self,session,buf):
+        self.check()
+        try:
+            output=session.process_rgb(buf,cancelled=self.cancelled.is_set)
+            if len(output)!=session.out_width*session.out_height*3:raise RuntimeError("Invalid RGB output length")
+        except Cancelled:raise
+        except Exception as exc:
+            self.check();raise DirectMLBackendError(str(exc)) from exc
+        self.check();return output
     def preview_frame(self,src,mode,size,sharp=0,denoise=0,grain=0,device=DEFAULT_DEVICE,assignments=None,at=None):
         src=pathlib.Path(src).resolve()
         if not src.is_file():raise RuntimeError("Source file missing.")
@@ -316,9 +369,24 @@ class Job:
                 if not raw.is_file():raise RuntimeError("No frame could be decoded.")
                 if neural:
                     self.progress(.2,"Reconstructing frame")
-                    self.run_capture([ENGINE,"-i",raw,"-o",model,"-n","realesrgan-x4plus","-s","4","-t","256","-m","models","-g","0","-j","1:1:1","-f","png"],cwd=ENGINE.parent)
-                    self.check()
-                    with Image.open(model) as im:enhanced=im.convert("RGB").resize((ow,oh),Image.Resampling.LANCZOS)
+                    model_name,scale=select_neural_model(w,h,ow,oh,mode==MODES[3])
+                    enhanced=None
+                    if mode==MODES[3]:
+                        try:
+                            with self.directml_session(w,h,scale) as session:
+                                with Image.open(raw) as original:
+                                    rgb=self.directml_rgb(session,original.convert("RGB").tobytes())
+                                enhanced=Image.frombytes("RGB",(w*scale,h*scale),rgb)
+                            self.log("AI preview backend: DirectML GPU-only")
+                        except DirectMLBackendError as exc:
+                            self.check();self.log(f"AI preview backend: Vulkan fallback ({str(exc)[:500]})")
+                    if enhanced is None:
+                        self.run_capture([ENGINE,"-i",raw,"-o",model,"-n",model_name,"-s",str(scale),"-t","256","-m","models","-g","0","-j","1:1:1","-f","png"],cwd=ENGINE.parent)
+                        self.check()
+                        with Image.open(model) as im:
+                            if im.size!=(w*scale,h*scale):raise RuntimeError("AI model output dimensions did not match native scale")
+                            enhanced=im.convert("RGB")
+                    if enhanced.size!=(ow,oh):enhanced=enhanced.resize((ow,oh),Image.Resampling.LANCZOS)
                     if mode==MODES[1]:
                         with Image.open(raw) as im:base=im.convert("RGB").resize((ow,oh),Image.Resampling.LANCZOS)
                         enhanced=Image.blend(base,enhanced,.72)
@@ -352,6 +420,7 @@ class Job:
         if mode!=MODES[2]:plan["scale"]="GPU"
         post,gpu_post=stage_filters(plan,sharp,denoise,grain,ow,oh,False)
         self.log("Assignment: "+ " ".join(f"{k}={v}" for k,v in plan.items())+" fps=CPU grain=CPU")
+        self.log(f"Actual encoder: {encoder_args(codec)[1]}; frame interpolation: {'CPU before AI' if target_fps>meta['fps'] and mode!=MODES[2] else 'CPU' if target_fps>meta['fps'] else 'off'}")
         self.log(f"Hardware: {GPU_NAME if plan['scale']=='GPU' else CPU_NAME}; FPS interpolation / grain: CPU")
         self.log(f"Чёткость {sharp}%, шумоподавление {denoise}%, зерно {grain}%; FPS {float(target_fps):.3f}")
         if target_fps>meta["fps"]:self.log("Интерполяция движения: CPU → GPU. Это не дублирование кадров; на склейках возможны артефакты.")
@@ -360,7 +429,7 @@ class Job:
         if mode.startswith("ИИ") and max(w,h)>2560:
             raise RuntimeError("Нейросеть x4 на таком исходнике создаёт очень большие кадры. Используйте быстрый GPU-режим или предварительно уменьшите исходник до 1440p.")
         TMP.mkdir(parents=True,exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="job-",dir=TMP) as temp_name:
+        with RetryJobTempDirectory(prefix="job-",dir=TMP,log=self.log) as temp_name:
             temp=pathlib.Path(temp_name); video=temp/"scaled.mp4"; self.log("Обработка локально. Исходник не изменяется.")
             try:
                 if mode==MODES[2]:
@@ -373,7 +442,7 @@ class Job:
                     cmd+=["-map","0:v:0","-an","-vf",vf]+encoder_args(codec)+["-y",video]
                     self.run_ffmpeg(cmd,duration,target_fps)
                 else:
-                    self.neural(src,video,meta,(ow,oh),codec,seek,duration if sample else 0,mode==MODES[1],temp,target_fps,pre,post,gpu_post,(sharp,denoise,grain) if auto_balance else None)
+                    self.neural(src,video,meta,(ow,oh),codec,seek,duration if sample else 0,mode==MODES[1],temp,target_fps,pre,post,gpu_post,(sharp,denoise,grain) if auto_balance else None,fast=mode==MODES[3])
                 self.check()
                 self.progress(.99,"Сохраняю звук и видео…")
                 # Remux the original audio tracks; use AAC only where MP4 compatibility requires it.
@@ -405,9 +474,117 @@ class Job:
                 finally:
                     if part.exists():part.unlink()
             finally:self.stop_remaining()
-    def neural(self,src,video,meta,target,codec,seek,duration,gentle,temp,target_fps,pre,post,gpu_post=False,auto_config=None):
+    def neural(self,src,video,meta,target,codec,seek,duration,gentle,temp,target_fps,pre,post,gpu_post=False,auto_config=None,fast=False):
+        if fast:
+            try:
+                self.neural_directml(src,video,meta,target,codec,seek,duration,temp,target_fps,pre,post,gpu_post,auto_config)
+                return
+            except DirectMLBackendError as exc:
+                self.check()  # Never retry a cancelled job.
+                # Only the job-owned temporary intermediate is removed. The
+                # DirectML method has already closed the session and children.
+                for attempt in range(8):
+                    try:video.unlink(missing_ok=True);break
+                    except PermissionError:
+                        if attempt==7:raise
+                        self.check();time.sleep(.15)
+                self.check()
+                self.log(f"AI backend: Vulkan fallback ({str(exc)[:500]})")
+                self.progress(0,"DirectML fallback: restarting with Vulkan")
+        self.neural_vulkan(src,video,meta,target,codec,seek,duration,gentle,temp,target_fps,pre,post,gpu_post,auto_config,fast)
+    def neural_directml(self,src,video,meta,target,codec,seek,duration,temp,target_fps,pre,post,gpu_post=False,auto_config=None):
+        w,h=meta["w"],meta["h"];ow,oh=target;fps=str(target_fps)
+        model_name,scale=select_neural_model(w,h,ow,oh,True)
+        init_start=time.monotonic()
+        session=self.directml_session(w,h,scale)
+        count=0;inferred=0;dec=None;enc=None;pending=[];started=time.monotonic()
+        timing={"session_init":started-init_start,"decode":0.,"inference_resize":0.,"encoder_feed":0.,"auto_test":0.,"flush":0.}
+        total_seconds=duration or meta["duration"];total=max(1,round(total_seconds*float(target_fps))) if total_seconds else 0
+        frame_bytes=w*h*3
+        pilot_limit=max(1,min(8,48*1024*1024//(ow*oh*3)))
+        dcmd=[FFMPEG,"-hide_banner","-loglevel","error"]
+        if seek:dcmd+=["-ss",str(seek)]
+        dcmd+=["-i",src]
+        if duration:dcmd+=["-t",str(duration)]
+        dcmd+=["-map","0:v:0","-an","-sn","-vf",pre,"-pix_fmt","rgb24","-f","rawvideo","pipe:1"]
+        def start_encoder(filters,gpu,el):
+            ecmd=[FFMPEG,"-hide_banner","-loglevel","error"]+(VULKAN_ARGS if gpu else [])+["-f","rawvideo","-pix_fmt","rgb24","-s",f"{ow}x{oh}","-r",fps,"-i","pipe:0","-an"]+(["-vf",",".join(([] if gpu else ["format=yuv420p"])+filters)] if filters else [])+encoder_args(codec)+["-y",video]
+            return self.launch(ecmd,stdin=subprocess.PIPE,stderr=el,bufsize=1024*1024)
+        def stop_child(proc):
+            if proc is None:return
+            if proc.poll() is None:
+                try:proc.terminate()
+                except OSError:pass
+                try:proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill();proc.wait(timeout=3)
+            if os.name=="nt" and hasattr(proc,"_handle"):
+                import _winapi
+                if _winapi.WaitForSingleObject(proc._handle,5000)!=_winapi.WAIT_OBJECT_0:
+                    raise RuntimeError("FFmpeg child did not stop")
+            for pipe in (getattr(proc,"stdout",None),getattr(proc,"stdin",None)):
+                if pipe is not None and not pipe.closed:
+                    try:pipe.close()
+                    except OSError:pass
+        def write_frame(data):
+            nonlocal count
+            self.check();t=time.monotonic()
+            try:enc.stdin.write(data)
+            except BrokenPipeError:
+                self.check();raise RuntimeError("Encoder stopped: "+(temp/"encode.log").read_text(errors="replace")[-1500:])
+            timing["encoder_feed"]+=time.monotonic()-t;count+=1
+            self.progress(min(.98,count/total) if total else 0,f"DirectML: {count}/{total or '?'} frames")
+        def finish_pilot(el):
+            nonlocal enc,post,gpu_post
+            t=time.monotonic()
+            post,gpu_post=self.balance_neural(b"".join(pending),len(pending),ow,oh,fps,codec,*auto_config,timing["inference_resize"]/len(pending))
+            enc=start_encoder(post,gpu_post,el)
+            timing["auto_test"]+=time.monotonic()-t
+            for data in pending:write_frame(data)
+            pending.clear()
+        try:
+            self.log(f"AI backend: DirectML GPU-only adapter 0; {model_name} (native {scale}x), intermediate {w*scale}x{h*scale}")
+            with open(temp/"decode.log","wb") as dl,open(temp/"encode.log","wb") as el:
+                try:
+                    dec=self.launch(dcmd,stdout=subprocess.PIPE,stderr=dl,bufsize=1024*1024)
+                    if not auto_config:enc=start_encoder(post,gpu_post,el)
+                    buf=bytearray(frame_bytes);view=memoryview(buf)
+                    while True:
+                        self.check();t=time.monotonic();read=0
+                        while read<frame_bytes:
+                            amount=dec.stdout.readinto(view[read:])
+                            if not amount:break
+                            read+=amount
+                        timing["decode"]+=time.monotonic()-t
+                        self.check()
+                        if not read:break
+                        if read!=frame_bytes:raise RuntimeError("Incomplete decoded RGB frame")
+                        t=time.monotonic();data=self.directml_rgb(session,buf)
+                        if (w*scale,h*scale)!=(ow,oh):
+                            data=Image.frombytes("RGB",(w*scale,h*scale),data).resize((ow,oh),Image.Resampling.LANCZOS).tobytes()
+                        timing["inference_resize"]+=time.monotonic()-t;inferred+=1
+                        if enc is None:
+                            pending.append(data)
+                            self.progress(min(.98,inferred/total) if total else 0,f"DirectML: {inferred}/{total or '?'} frames; preparing encoder")
+                            if len(pending)>=pilot_limit:finish_pilot(el)
+                        else:write_frame(data)
+                    t=time.monotonic();dec.wait();self.check()
+                    if dec.returncode:raise RuntimeError("Decoder failed: "+(temp/"decode.log").read_text(errors="replace")[-1200:])
+                    if enc is None and pending:finish_pilot(el)
+                    if enc is None or count==0:raise RuntimeError("No video frames decoded.")
+                    enc.stdin.close();enc.wait();self.check();timing["flush"]+=time.monotonic()-t
+                    if enc.returncode:raise RuntimeError("Encoder failed: "+(temp/"encode.log").read_text(errors="replace")[-1200:])
+                    self.log("DirectML timing (seconds): "+", ".join(f"{k}={v:.2f}" for k,v in timing.items())+f", total={time.monotonic()-started+timing['session_init']:.2f}, frames={count}")
+                finally:
+                    try:stop_child(dec)
+                    finally:stop_child(enc)
+        finally:
+            session.close()
+    def neural_vulkan(self,src,video,meta,target,codec,seek,duration,gentle,temp,target_fps,pre,post,gpu_post=False,auto_config=None,fast=False):
         if not ENGINE.is_file() or not (MODELS/"realesrgan-x4plus.bin").is_file():raise RuntimeError("Не найден локальный движок Real-ESRGAN.")
         w,h=meta["w"],meta["h"];ow,oh=target;fps=str(target_fps)
+        model_name,scale=select_neural_model(w,h,ow,oh,fast)
+        self.log(f"AI model: {model_name} (native {scale}x); intermediate {w*scale}x{h*scale}")
         total_seconds=duration or meta["duration"];total=max(1,round(total_seconds*float(target_fps))) if total_seconds else 0
         inp=temp/"input";out=temp/"output";inp.mkdir();out.mkdir()
         dcmd=[FFMPEG,"-hide_banner","-loglevel","error"]
@@ -419,7 +596,9 @@ class Job:
             ecmd=[FFMPEG,"-hide_banner","-loglevel","error"]+(VULKAN_ARGS if gpu else [])+["-f","rawvideo","-pix_fmt","rgb24","-s",f"{ow}x{oh}","-r",fps,"-i","pipe:0","-an"]+(["-vf",",".join(([] if gpu else ["format=yuv420p"])+filters)] if filters else [])+encoder_args(codec)+["-y",video]
             return self.launch(ecmd,stdin=subprocess.PIPE,stderr=el,bufsize=1024*1024)
         def enhanced_frame(name):
-            with Image.open(out/name) as im:enhanced=im.convert("RGB").resize((ow,oh),Image.Resampling.LANCZOS)
+            with Image.open(out/name) as im:
+                if im.size!=(w*scale,h*scale):raise RuntimeError("AI model output dimensions did not match native scale")
+                enhanced=im.convert("RGB").resize((ow,oh),Image.Resampling.LANCZOS)
             if gentle:
                 with Image.open(inp/name) as original:base=original.convert("RGB").resize((ow,oh),Image.Resampling.LANCZOS)
                 enhanced=Image.blend(base,enhanced,.72)
@@ -428,10 +607,11 @@ class Job:
             dec=self.launch(dcmd,stdout=subprocess.PIPE,stderr=dl,bufsize=0)
             enc=None if auto_config else start_encoder(post,gpu_post,el)
             count=0;started=time.monotonic();frame_bytes=w*h*3
-            batch=max(2,min(12, int(750_000_000/(w*h*16*3))))
+            timing={"decode_png":0.,"engine_wall":0.,"encoder_feed":0.,"auto_test":0.,"flush":0.}
+            batch=max(2,min(24, int(750_000_000/(w*h*scale*scale*3))))
             try:
                 while True:
-                    self.check();names=[]
+                    self.check();names=[];read_start=time.monotonic()
                     for k in range(batch):
                         buf=bytearray()
                         while len(buf)<frame_bytes:
@@ -441,10 +621,31 @@ class Job:
                         if not buf:break
                         if len(buf)!=frame_bytes:raise RuntimeError("Неполный кадр при декодировании.")
                         name=f"{k:06d}.png";Image.frombytes("RGB",(w,h),bytes(buf)).save(inp/name,compress_level=1);names.append(name)
+                    timing["decode_png"]+=time.monotonic()-read_start
                     if not names:break
-                    cmd=[ENGINE,"-i",inp,"-o",out,"-n","realesrgan-x4plus","-s","4","-t","256","-m","models","-g","0","-j","1:1:1","-f","png"]
+                    cmd=[ENGINE,"-i",inp,"-o",out,"-n",model_name,"-s",str(scale),"-t","256","-m","models","-g","0","-j","1:1:1","-f","png"]
                     self.progress(min(.98,count/total) if total else 0,f"Real-ESRGAN: {count}/{total or '?'} frames; processing batch {len(names)}...")
                     completed=set()
+                    base_count=count
+                    next_output=0
+                    def write_ready(final=False):
+                        # Drain completed files in source order while GPU processing continues.
+                        nonlocal count,next_output
+                        if enc is None:return
+                        while next_output<len(names):
+                            self.check();name=names[next_output]
+                            if not final and name not in completed:break
+                            p=out/name
+                            if final and not p.exists():raise RuntimeError("Real-ESRGAN output missing: "+name)
+                            feed_start=time.monotonic()
+                            try:data=enhanced_frame(name)
+                            except OSError:
+                                if final:raise
+                                break  # Writer may still own the file handle on Windows.
+                            try:enc.stdin.write(data)
+                            except BrokenPipeError:raise RuntimeError("Encoder stopped: "+(temp/"encode.log").read_text(errors="replace")[-1500:])
+                            timing["encoder_feed"]+=time.monotonic()-feed_start
+                            count+=1;next_output+=1
                     def report_batch():
                         for name in names:
                             if name in completed:continue
@@ -454,32 +655,37 @@ class Job:
                                     if frame.read()!=b"\x00\x00\x00\x00IEND\xaeB\x60\x82":continue
                             except OSError:continue
                             completed.add(name)
-                        current=count+len(completed)
+                        write_ready()
+                        current=base_count+len(completed)
                         if current>report_batch.last:
                             report_batch.last=current
                             self.progress(min(.98,current/total) if total else 0,f"Real-ESRGAN: {current}/{total or '?'} frames")
                     report_batch.last=count
                     batch_start=time.monotonic();result=self.run_capture(cmd,cwd=ENGINE.parent,on_tick=report_batch)
                     batch_seconds=time.monotonic()-batch_start
+                    timing["engine_wall"]+=batch_seconds
                     if enc is None:
+                        pilot_start=time.monotonic()
                         n=max(1,min(8,len(names),48*1024*1024//(ow*oh*3)))
                         data=b"".join(enhanced_frame(name) for name in names[:n])
                         post,gpu_post=self.balance_neural(data,n,ow,oh,fps,codec,*auto_config,batch_seconds/len(names))
                         del data
                         enc=start_encoder(post,gpu_post,el)
+                        timing["auto_test"]+=time.monotonic()-pilot_start
+                    write_ready(final=True)
+                    # The engine is now closed; avoid removing files it could still own.
                     for name in names:
-                        self.check();p=out/name
-                        if not p.exists():raise RuntimeError("Модель не создала кадр: "+name+"\n"+result[-800:])
-                        try:enc.stdin.write(enhanced_frame(name))
-                        except BrokenPipeError:raise RuntimeError("Кодировщик остановился: "+(temp/"encode.log").read_text(errors="replace")[-1500:])
-                        count+=1;(inp/name).unlink();p.unlink()
+                        (inp/name).unlink();(out/name).unlink()
                     elapsed=max(.001,time.monotonic()-started);speed=count/elapsed
-                    self.progress(min(.98,count/total) if total else 0,f"Real-ESRGAN: {count}/{total or '?'} кадров · {speed:.1f} кадр/с")
+                    self.progress(min(.98,count/total) if total else 0,f"Real-ESRGAN: {count}/{total or '?'} frames | batch complete; {speed:.2f} fps")
+                flush_start=time.monotonic()
                 dec.wait();self.check()
                 if enc is None:raise RuntimeError("No video frames decoded.")
                 enc.stdin.close();enc.wait();self.check()
+                timing["flush"]+=time.monotonic()-flush_start
                 if dec.returncode or enc.returncode or not count:
                     raise RuntimeError("Ошибка декодирования/кодирования: "+(temp/"decode.log").read_text(errors="replace")[-1200:]+"\n"+(temp/"encode.log").read_text(errors="replace")[-1200:])
+                self.log("Timing (seconds; overlapping stages): "+ ", ".join(f"{k}={v:.2f}" for k,v in timing.items())+f", total={time.monotonic()-started:.2f}, frames={count}")
                 self.log(f"Нейросеть обработала {count} кадров за {time.monotonic()-started:.1f} сек.")
             finally:
                 if dec.stdout:dec.stdout.close()
@@ -584,7 +790,12 @@ def gui():
     root.mainloop()
 
 if __name__=="__main__":
-    if "--smoke-test" in sys.argv:
+    if "--check-updates" in sys.argv:
+        from scale_ui import APP_VERSION,check_latest_release
+        report=pathlib.Path(sys.argv[sys.argv.index("--check-updates")+1])
+        state,newest=check_latest_release()
+        report.write_text(json.dumps({"version":APP_VERSION,"latest":newest,"status":state}),encoding="utf-8")
+    elif "--smoke-test" in sys.argv:
         report=pathlib.Path(sys.argv[sys.argv.index("--smoke-test")+1])
         try:
             from scale_ui import App
@@ -599,9 +810,18 @@ if __name__=="__main__":
             raise
     elif "--cli" in sys.argv:
         if hasattr(sys.stdout,"reconfigure"): sys.stdout.reconfigure(encoding="utf-8",errors="replace")
-        ap=argparse.ArgumentParser();ap.add_argument("--cli",action="store_true");ap.add_argument("input");ap.add_argument("output");ap.add_argument("--mode",choices=["neural","gentle","fast"],default="neural");ap.add_argument("--size",choices=["same","2x","1080","1440","4k"],default="2x");ap.add_argument("--sample",type=float,default=0);ap.add_argument("--cpu",action="store_true");ap.add_argument("--sharp",type=int,default=0);ap.add_argument("--denoise",type=int,default=0);ap.add_argument("--grain",type=int,default=0);ap.add_argument("--fps",choices=["same","30","60","120","2x"],default="same");a=ap.parse_args()
-        mode=MODES[["neural","gentle","fast"].index(a.mode)];size=SIZES[["same","2x","1080","1440","4k"].index(a.size)]
-        Job(print,lambda f,s:print(f"{f*100:.1f}% {s}",flush=True)).process(a.input,a.output,mode,size,"H.264 CPU (совместимый)" if a.cpu else "H.264 NVIDIA",a.sample,sharp=a.sharp,denoise=a.denoise,grain=a.grain,fps_choice={"same":FPS_OPTIONS[0],"30":"30 FPS","60":"60 FPS","120":"120 FPS","2x":"x2"}[a.fps])
+        ap=argparse.ArgumentParser();ap.add_argument("--cli",action="store_true");ap.add_argument("input");ap.add_argument("output");ap.add_argument("--mode",choices=["neural","gentle","fast","ai-fast"],default="neural");ap.add_argument("--size",choices=["same","2x","1080","1440","4k"],default="2x");ap.add_argument("--sample",type=float,default=0);ap.add_argument("--cpu",action="store_true");ap.add_argument("--sharp",type=int,default=0);ap.add_argument("--denoise",type=int,default=0);ap.add_argument("--grain",type=int,default=0);ap.add_argument("--fps",choices=["same","30","60","120","2x"],default="same");ap.add_argument("--log-file",type=pathlib.Path,default=None);a=ap.parse_args()
+        mode=MODES[["neural","gentle","fast","ai-fast"].index(a.mode)];size=SIZES[["same","2x","1080","1440","4k"].index(a.size)]
+        log_file=a.log_file.open("x",encoding="utf-8") if a.log_file else None
+        def emit(message):
+            if sys.stdout is not None:print(message,flush=True)
+            if log_file is not None:log_file.write(str(message)+"\n");log_file.flush()
+        try:
+            Job(emit,lambda f,s:emit(f"{f*100:.1f}% {s}")).process(a.input,a.output,mode,size,"H.264 CPU (совместимый)" if a.cpu else "H.264 NVIDIA",a.sample,sharp=a.sharp,denoise=a.denoise,grain=a.grain,fps_choice={"same":FPS_OPTIONS[0],"30":"30 FPS","60":"60 FPS","120":"120 FPS","2x":"x2"}[a.fps])
+        except BaseException as exc:
+            emit(f"ERROR: {type(exc).__name__}: {exc}");raise
+        finally:
+            if log_file is not None:log_file.close()
     else:
         from scale_ui import gui as queue_gui
         queue_gui(sys.modules[__name__])

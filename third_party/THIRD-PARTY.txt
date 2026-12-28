@@ -27,3 +27,7 @@ Python 3.12.0, Pillow 11.1.0, Tcl/Tk and PyInstaller 6.22.3:
   PyInstaller is distributed under GPL with a bootloader exception (see COPYING).
 
 XResora IO is an independent project not affiliated with these upstream projects.
+
+Additional Real-ESRGAN model conversions: see NATIVE-X2-MODEL.md and Real-ESRGAN-Compact-Model.md. The model files use the Real-ESRGAN BSD-3-Clause license included here.
+
+ONNX Runtime DirectML 1.24.4, NumPy 2.5.5 and Microsoft DirectML 1.15.4: see directml-experimental/ notices and Microsoft.AI.DirectML package license. https://github.com/microsoft/onnxruntime ; https://www.nuget.org/packages/Microsoft.AI.DirectML/1.15.4/License

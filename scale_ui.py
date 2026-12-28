@@ -1,10 +1,50 @@
 """AI Scale - queue interface; UI independent of the processing core."""
 from dataclasses import dataclass, field
 from pathlib import Path
-import os, threading, queue, tkinter as tk, re, time, math, subprocess, json, locale
+import os, threading, queue, tkinter as tk, re, time, math, subprocess, json, locale, sys, urllib.request, webbrowser
 from tkinter import ttk, filedialog, messagebox
 from tkinter.font import Font
 from PIL import Image, ImageDraw, ImageTk
+
+RELEASE_API="https://api.github.com/repos/isaacOXIN/XResora-IO/releases/latest"
+RELEASE_PAGE="https://github.com/isaacOXIN/XResora-IO/releases/latest"
+
+def installed_version():
+    if getattr(sys,"frozen",False) and os.name=="nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            dll=ctypes.WinDLL("version",use_last_error=True)
+            dll.GetFileVersionInfoSizeW.argtypes=(wintypes.LPCWSTR,ctypes.POINTER(wintypes.DWORD));dll.GetFileVersionInfoSizeW.restype=wintypes.DWORD
+            dll.GetFileVersionInfoW.argtypes=(wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,ctypes.c_void_p);dll.GetFileVersionInfoW.restype=wintypes.BOOL
+            dll.VerQueryValueW.argtypes=(ctypes.c_void_p,wintypes.LPCWSTR,ctypes.POINTER(ctypes.c_void_p),ctypes.POINTER(wintypes.UINT));dll.VerQueryValueW.restype=wintypes.BOOL
+            handle=wintypes.DWORD();size=dll.GetFileVersionInfoSizeW(sys.executable,ctypes.byref(handle))
+            if size:
+                data=ctypes.create_string_buffer(size);address=ctypes.c_void_p();length=wintypes.UINT()
+                if dll.GetFileVersionInfoW(sys.executable,0,size,data) and dll.VerQueryValueW(data,"\\",ctypes.byref(address),ctypes.byref(length)) and length.value>=52:
+                    fixed=ctypes.cast(address,ctypes.POINTER(wintypes.DWORD*13)).contents
+                    if fixed[0]==0xFEEF04BD:return (fixed[2]>>16,fixed[2]&65535,fixed[3]>>16)
+        except (OSError,ValueError,AttributeError):pass
+    return (1,0,1)
+
+APP_VERSION=installed_version()
+VERSION_LABEL="v"+".".join(map(str,APP_VERSION))
+
+def parse_release_version(data):
+    if not isinstance(data,dict) or data.get("draft") or data.get("prerelease"):return None
+    for key in ("tag_name","name"):
+        match=re.search(r"(?<![\d.])v?(\d+)\.(\d+)\.(\d+)(?![\d.])",str(data.get(key,"")),re.I)
+        if match:return tuple(int(n) for n in match.groups())
+    return None
+
+def check_latest_release(version=None,opener=None):
+    try:
+        request=urllib.request.Request(RELEASE_API,headers={"User-Agent":"XResora-IO-UpdateCheck/"+VERSION_LABEL,"Accept":"application/vnd.github+json"})
+        with (opener or urllib.request.urlopen)(request,timeout=5) as response:
+            newest=parse_release_version(json.loads(response.read(1024*1024)))
+        if newest is None:return "failed",None
+        return ("available" if newest>(APP_VERSION if version is None else version) else "current"),newest
+    except Exception:return "failed",None
 
 BG="#101217"; CARD="#191d25"; FIELD="#232936"; HOVER="#303b4d"
 TEXT="#eef2fa"; MUTED="#a5afc2"; DIM="#768498"; ACC="#7c92ff"
@@ -72,6 +112,12 @@ def eta_text(seconds):
     if n>=60:return f"~{n//60}м {n%60}с"
     return f"~{n}с"
 
+def elapsed_text(seconds):
+    n=max(0,round(seconds))
+    if n>=3600:return f"{n//3600}\u0447 {(n%3600)//60}\u043c {n%60}\u0441"
+    if n>=60:return f"{n//60}\u043c {n%60}\u0441"
+    return f"{n}\u0441"
+
 @dataclass(eq=False)
 class Task:
     src: str
@@ -95,6 +141,8 @@ class Task:
     eta: ProgressETA=field(default_factory=ProgressETA)
     frames_done: int=0
     frames_total: str=""
+    render_seconds: float | None=None
+    auto_output: bool=False
 
 def dark_title(root):
     """Style the actual native Tk wrapper HWND, never OS-wide settings."""
@@ -163,7 +211,15 @@ def commit_active_number(widget,event=None):
 
 
 # UI language is independent from the canonical settings exchanged with the engine.
-_TRANSLATIONS = {"Локальное улучшение видео  /  Real-ESRGAN":"Local video enhancement  /  Real-ESRGAN","Параметры":"Settings","Устройство обработки":"Processing device","Обработка":"Processing","Разрешение":"Resolution","Кодек":"Codec","Частота кадров":"Frame rate","Чёткость":"Sharpness","Шумоподавление":"Denoise","Зерно":"Grain","Результат":"Output","Путь…":"Browse…","Применить к видео":"Apply to video","Очередь":"Queue","+ Добавить видео":"+ Add videos","Проба 1 сек":"1s preview","Кадр":"Frame","Открыть результат":"Open output","Стоп очереди":"Stop queue","▶  Запустить очередь":"▶  Start queue","Настройки для новых видео":"Settings for new videos","Добавьте видео для обработки":"Add videos to process","0 видео":"0 videos","Авто":"Auto","Всё на GPU":"All on GPU","Всё на CPU":"All on CPU","Своё":"Custom","ИИ — чёткие детали":"AI — sharp details","ИИ — бережный":"AI — gentle","Быстро — чёткость (без ИИ)":"Fast — sharpness (no AI)","Быстро — чёткость GPU (без ИИ)":"Fast — GPU sharpness (no AI)","Исходное разрешение":"Original resolution","x2 (до 4K)":"x2 (up to 4K)","Как в исходнике":"Original frame rate","H.264 CPU (совместимый)":"H.264 CPU (compatible)","Распределение по тесту на ролике  •  FPS/зерно CPU":"Balanced by a clip test  •  FPS/grain on CPU","ИИ/масштаб/фильтры GPU  •  FPS/зерно CPU":"AI/scale/filters on GPU  •  FPS/grain on CPU","Масштаб и фильтры CPU  •  нейросеть только GPU":"Scale and filters on CPU  •  AI only on GPU","Нажмите метку GPU/CPU у параметра для переключения":"Click a GPU/CPU label to switch its device","Выбрать видео":"Select videos","Видео":"Videos","Все файлы":"All files","Сохранить результат":"Save output","Настройки задания сохранены":"Job settings saved","Путь результата":"Output path","Проба 1 секунда добавлена в очередь":"1-second preview added to queue","Отмена предпросмотра…":"Cancelling preview…","Предпросмотр кадра…":"Generating frame preview…","Кадр готов":"Frame ready","Предпросмотр отменён":"Preview cancelled","XResora IO • Предпросмотр кадра":"XResora IO • Frame preview","Закрыть":"Close","Открыть файл":"Open file","Файл результата не найден":"Output file not found","Не удалось открыть папку результата":"Could not open output folder","Очередь завершена":"Queue complete","Подготовка":"Preparing","Остановлено":"Stopped","Остановка…":"Stopping…","Отмена…":"Cancelling…","Отменено":"Cancelled","Останавливаю текущую обработку…":"Stopping current job…","Готово":"Done","Очередь остановлена. Можно продолжить.":"Queue stopped. Ready to resume.","Обработка отменена":"Processing cancelled","Ошибка обработки — выберите видео":"Processing error — select the video","Отменить предпросмотр и закрыть приложение?":"Cancel the preview and close the application?","Остановить текущую обработку и закрыть приложение?":"Stop the current job and close the application?","Отменить кадр":"Cancel frame","Добавьте видео. Параметры каждого задания можно изменить отдельно.":"Add videos. Each job's settings can be changed separately.","Добавьте видео через «Добавить видео».\nПараметры каждого задания можно изменить отдельно.":"Add videos using “Add videos”.\nEach job's settings can be changed separately.","Отменить":"Cancel","Оценка…":"Estimating…","В очереди":"Queued","Результат не может совпадать с исходным видео.":"Output must differ from the source video.","В файле нет видео.":"No video stream in the file.","Не удалось определить частоту кадров.":"Could not determine the frame rate.","Не удалось подобрать свободное имя файла.":"Could not find an unused output filename.","Отменено.":"Cancelled.","Исходный видеофайл не найден.":"Source video not found.","Выберите новое имя; исходник не перезаписывается.":"Choose a new output filename; the source will not be overwritten.","Нейросеть x4 на таком исходнике создаёт очень большие кадры. Используйте быстрый GPU-режим или предварительно уменьшите исходник до 1440p.":"4x AI processing produces very large frames at this source resolution. Use fast GPU mode or reduce the source to 1440p first.","Размер результата не совпал с настройкой.":"Output resolution did not match the selected setting.","Не все аудиодорожки сохранены.":"Not all audio tracks were preserved.","Не совпала запрошенная частота кадров.":"Output frame rate did not match the requested value.","Выходной файл уже существует.":"The output file already exists.","Не найден локальный движок Real-ESRGAN.":"The local Real-ESRGAN engine was not found.","Неполный кадр при декодировании.":"Incomplete frame during decoding.","Сохраняю звук и видео…":"Saving audio and video…"}
+_TRANSLATIONS = {"ИИ — быстро":"AI - fast","Локальное улучшение видео  /  Real-ESRGAN":"Local video enhancement  /  Real-ESRGAN","Параметры":"Settings","Устройство обработки":"Processing device","Обработка":"Processing","Разрешение":"Resolution","Кодек":"Codec","Частота кадров":"Frame rate","Чёткость":"Sharpness","Шумоподавление":"Denoise","Зерно":"Grain","Результат":"Output","Путь…":"Browse…","Применить к видео":"Apply to video","Очередь":"Queue","+ Добавить видео":"+ Add videos","Проба 1 сек":"1s preview","Кадр":"Frame","Открыть результат":"Open output","Стоп очереди":"Stop queue","▶  Запустить очередь":"▶  Start queue","Настройки для новых видео":"Settings for new videos","Добавьте видео для обработки":"Add videos to process","0 видео":"0 videos","Авто":"Auto","Всё на GPU":"All on GPU","Всё на CPU":"All on CPU","Своё":"Custom","ИИ — чёткие детали":"AI — sharp details","ИИ — бережный":"AI — gentle","Быстро — чёткость (без ИИ)":"Fast — sharpness (no AI)","Быстро — чёткость GPU (без ИИ)":"Fast — GPU sharpness (no AI)","Исходное разрешение":"Original resolution","x2 (до 4K)":"x2 (up to 4K)","Как в исходнике":"Original frame rate","H.264 CPU (совместимый)":"H.264 CPU (compatible)","Распределение по тесту на ролике  •  FPS/зерно CPU":"Balanced by a clip test  •  FPS/grain on CPU","ИИ/масштаб/фильтры GPU  •  FPS/зерно CPU":"AI/scale/filters on GPU  •  FPS/grain on CPU","Масштаб и фильтры CPU  •  нейросеть только GPU":"Scale and filters on CPU  •  AI only on GPU","Нажмите метку GPU/CPU у параметра для переключения":"Click a GPU/CPU label to switch its device","Выбрать видео":"Select videos","Видео":"Videos","Все файлы":"All files","Сохранить результат":"Save output","Настройки задания сохранены":"Job settings saved","Путь результата":"Output path","Проба 1 секунда добавлена в очередь":"1-second preview added to queue","Отмена предпросмотра…":"Cancelling preview…","Предпросмотр кадра…":"Generating frame preview…","Кадр готов":"Frame ready","Предпросмотр отменён":"Preview cancelled","XResora IO • Предпросмотр кадра":"XResora IO • Frame preview","Закрыть":"Close","Открыть файл":"Open file","Файл результата не найден":"Output file not found","Не удалось открыть папку результата":"Could not open output folder","Очередь завершена":"Queue complete","Подготовка":"Preparing","Остановлено":"Stopped","Остановка…":"Stopping…","Отмена…":"Cancelling…","Отменено":"Cancelled","Останавливаю текущую обработку…":"Stopping current job…","Готово":"Done","Очередь остановлена. Можно продолжить.":"Queue stopped. Ready to resume.","Обработка отменена":"Processing cancelled","Ошибка обработки — выберите видео":"Processing error — select the video","Отменить предпросмотр и закрыть приложение?":"Cancel the preview and close the application?","Остановить текущую обработку и закрыть приложение?":"Stop the current job and close the application?","Отменить кадр":"Cancel frame","Добавьте видео. Параметры каждого задания можно изменить отдельно.":"Add videos. Each job's settings can be changed separately.","Добавьте видео через «Добавить видео».\nПараметры каждого задания можно изменить отдельно.":"Add videos using “Add videos”.\nEach job's settings can be changed separately.","Отменить":"Cancel","Оценка…":"Estimating…","В очереди":"Queued","Результат не может совпадать с исходным видео.":"Output must differ from the source video.","В файле нет видео.":"No video stream in the file.","Не удалось определить частоту кадров.":"Could not determine the frame rate.","Не удалось подобрать свободное имя файла.":"Could not find an unused output filename.","Отменено.":"Cancelled.","Исходный видеофайл не найден.":"Source video not found.","Выберите новое имя; исходник не перезаписывается.":"Choose a new output filename; the source will not be overwritten.","Нейросеть x4 на таком исходнике создаёт очень большие кадры. Используйте быстрый GPU-режим или предварительно уменьшите исходник до 1440p.":"4x AI processing produces very large frames at this source resolution. Use fast GPU mode or reduce the source to 1440p first.","Размер результата не совпал с настройкой.":"Output resolution did not match the selected setting.","Не все аудиодорожки сохранены.":"Not all audio tracks were preserved.","Не совпала запрошенная частота кадров.":"Output frame rate did not match the requested value.","Выходной файл уже существует.":"The output file already exists.","Не найден локальный движок Real-ESRGAN.":"The local Real-ESRGAN engine was not found.","Неполный кадр при декодировании.":"Incomplete frame during decoding.","Сохраняю звук и видео…":"Saving audio and video…"}
+_TRANSLATIONS.update({
+    "\u041f\u0440\u043e\u0432\u0435\u0440\u043a\u0430 \u0432\u0435\u0440\u0441\u0438\u0438":"Checking version",
+    "\u0410\u043a\u0442\u0443\u0430\u043b\u044c\u043d\u043e":"Up to date",
+    "\u0414\u043e\u0441\u0442\u0443\u043f\u043d\u043e \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435":"Update available",
+    "\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043f\u0440\u043e\u0432\u0435\u0440\u0438\u0442\u044c":"Could not check",
+    "\u041f\u0440\u043e\u0432\u0435\u0440\u0438\u0442\u044c \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u044f":"Check for updates",
+})
+
 def _config_file():
     override=os.environ.get("XRESORA_CONFIG_DIR")
     home=Path(override) if override else Path(os.environ.get("LOCALAPPDATA") or (Path.home()/".config"))/"XResora IO"
@@ -419,7 +475,7 @@ def tr(text):
         n=int(m.group(1));return f"{n} {'video' if n==1 else 'videos'}   •   {m.group(2)} done"
     if re.fullmatch(r"\d+ / (~?\d+|\?) кадров",s):return s.replace(" кадров"," frames")
     s=s.replace("Оценка…","Estimating…") if s.startswith(tuple(str(x) for x in range(10))) and "%" in s else s
-    if re.search(r"~\d+[чмс]",s):
+    if re.search(r"(?:~|%.*)\d+[чмс]",s):
         s=re.sub(r"(?<=\d)ч\b","h",s);s=re.sub(r"(?<=\d)м\b","m",s);s=re.sub(r"(?<=\d)с\b","s",s)
     if "  •  " in s:
         parts=s.split("  •  ")
@@ -798,6 +854,14 @@ class DarkScrollbar(tk.Canvas):
         frac=(e.y-self.drag-4)/max(1,h-size)
         self.target.yview_moveto(max(0,min(1,frac))*(1-(self.last-self.first)))
 
+def result_path(src,mode,size,core,parent=None):
+    p=Path(src)
+    modes=("AI-Detail","AI-Gentle","Default","AI-Fast")
+    sizes=("Original","X2","FHD","QHD","4K")
+    mode_tag=modes[core.MODES.index(mode)]
+    size_tag=sizes[core.SIZES.index(size)]
+    return (Path(parent) if parent is not None else p.parent)/(f"{p.stem}_{mode_tag}_{size_tag}.mp4")
+
 def safe_path(src,desired,reserved):
     p=Path(desired)
     if p.resolve()==Path(src).resolve():
@@ -838,6 +902,7 @@ class App:
         self.status=tk.StringVar(value="Добавьте видео для обработки")
         self.queue_status=tk.StringVar(value="0 видео")
         self.badges={};self.locks={};self.lock_images={}
+        self.update_status="idle";self.update_results=queue.Queue()
         self.build()
         for var in (*self.vars.values(), *self.assign_vars.values(), self.output):
             var.trace_add("write",self.settings_changed)
@@ -849,6 +914,7 @@ class App:
         r.bind("<FocusOut>",lambda e:refresh_title(r,e),add="+")
         refresh_title(r)
         self.placement=WindowPlacement(r)
+        if os.environ.get("XRESORA_HEADLESS_TEST")!="1":r.after(200,self.check_update)
 
     def build(self):
         r=self.root
@@ -856,7 +922,11 @@ class App:
         r.rowconfigure(2,weight=1)
         header=tk.Frame(r,bg=BG);header.grid(row=0,column=0,sticky="ew",padx=26,pady=(19,13))
         left=tk.Frame(header,bg=BG);left.pack(side="left")
-        label(left,"XResora IO",26,ACC,BG,True).pack(anchor="w")
+        titlebar=tk.Frame(left,bg=BG);titlebar.pack(anchor="w")
+        label(titlebar,"XResora IO",26,ACC,BG,True).pack(side="left")
+        label(titlebar,VERSION_LABEL,10,MUTED,BG).pack(side="left",padx=(10,8))
+        self.update_button=FlatButton(titlebar,"\u041f\u0440\u043e\u0432\u0435\u0440\u0438\u0442\u044c \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u044f",self.update_clicked,quiet=True)
+        self.update_button.configure(font=("Segoe UI",9),padx=8,pady=4);self.update_button.pack(side="left")
         label(left,"Локальное улучшение видео  /  Real-ESRGAN",10,MUTED,BG).pack(anchor="w")
         hardware=tk.Frame(header,bg=BG);hardware.pack(side="right",anchor="ne",pady=4)
         self.gpu_label=label(hardware,"GPU  •  "+getattr(self.core,"GPU_NAME","GPU"),10,GREEN,BG,True)
@@ -879,7 +949,7 @@ class App:
         self.device_note=label(devicebar,"",9,MUTED,anchor="w");self.device_note.pack(side="left",fill="x",expand=True)
         grid=tk.Frame(settings,bg=CARD);grid.pack(fill="x",padx=18,pady=(0,6))
         for i in range(4):grid.columnconfigure(i,weight=1,uniform="params")
-        specs=[("Обработка","mode",(self.core.MODES if getattr(self.core,"GPU_AVAILABLE",True) else (self.core.MODES[2],)),"GPU"),("Разрешение","size",self.core.SIZES,"GPU"),
+        specs=[("Обработка","mode",((self.core.MODES[0],self.core.MODES[1],self.core.MODES[3],self.core.MODES[2]) if getattr(self.core,"GPU_AVAILABLE",True) else (self.core.MODES[2],)),"GPU"),("Разрешение","size",self.core.SIZES,"GPU"),
                ("Кодек","codec",("H.264","H.265"),"GPU"),("Частота кадров","fps",self.core.FPS_OPTIONS,"CPU")]
         for i,(title,key,values,badge) in enumerate(specs):
             f=tk.Frame(grid,bg=CARD);f.grid(row=0,column=i,sticky="ew",padx=(0,10 if i<3 else 0))
@@ -944,6 +1014,23 @@ class App:
         self.stop_btn=FlatButton(bottom,"Стоп очереди",self.stop,danger=True);self.stop_btn.pack(side="right",padx=8)
         self.start_btn=FlatButton(bottom,"▶  Запустить очередь",self.start,primary=True);self.start_btn.pack(side="right")
         self.buttons()
+
+    def update_clicked(self):
+        if self.update_status=="available":webbrowser.open(RELEASE_PAGE)
+        elif self.update_status!="checking":self.check_update()
+    def check_update(self):
+        if self.update_status=="checking":return
+        self.update_status="checking";self.update_button.configure(text="\u041f\u0440\u043e\u0432\u0435\u0440\u043a\u0430 \u0432\u0435\u0440\u0441\u0438\u0438");self.update_button.enable(False)
+        threading.Thread(target=lambda:self.update_results.put(check_latest_release()),daemon=True).start()
+        self.root.after(100,self.poll_update)
+    def poll_update(self):
+        try:state,newest=self.update_results.get_nowait()
+        except queue.Empty:
+            self.root.after(100,self.poll_update);return
+        self.update_status=state
+        labels={"current":"\u0410\u043a\u0442\u0443\u0430\u043b\u044c\u043d\u043e","available":"\u0414\u043e\u0441\u0442\u0443\u043f\u043d\u043e \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435","failed":"\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043f\u0440\u043e\u0432\u0435\u0440\u0438\u0442\u044c"}
+        self.update_button.fg=GREEN if state=="available" else MUTED
+        self.update_button.configure(text=labels[state]);self.update_button.enable(True)
 
     def update_language_button(self):
         if LANGUAGE=="ru":self.language_btn.configure(text="RU  →  EN")
@@ -1068,8 +1155,9 @@ class App:
         files=filedialog.askopenfilenames(parent=self.root,title=tr("Выбрать видео"),
                         filetypes=[(tr("Видео"),"*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.ts"),(tr("Все файлы"),"*.*")])
         for src in files:
-            p=Path(src);dst=safe_path(src,p.with_name(p.stem+"_AI.mp4"),self.reserved())
-            self.tasks.append(Task(src,dst,**self.values()))
+            settings=self.values()
+            dst=safe_path(src,result_path(src,settings["mode"],settings["size"],self.core),self.reserved())
+            self.tasks.append(Task(src,dst,**settings,auto_output=True))
         if files:
             self.rebuild();self.select(self.tasks[-len(files)])
             self.status.set(f"Добавлено: {len(files)}")
@@ -1103,10 +1191,15 @@ class App:
             reserved=self.reserved(t)
             if t.state=="done":
                 reserved.add(str(Path(t.result or t.dst).resolve()).casefold())
-            t.dst=safe_path(t.src,self.output.get() or t.dst,reserved)
-            for k,v in self.values().items():setattr(t,k,v)
+            settings=self.values();desired=Path(self.output.get() or t.dst)
+            if t.auto_output and desired.name!=Path(t.dst).name:
+                t.auto_output=False
+            if t.auto_output and (was_done or settings["mode"]!=t.mode or settings["size"]!=t.size or desired.parent!=Path(t.dst).parent):
+                desired=result_path(t.src,settings["mode"],settings["size"],self.core,desired.parent)
+            t.dst=safe_path(t.src,desired,reserved)
+            for k,v in settings.items():setattr(t,k,v)
             if was_done:
-                t.state="waiting";t.pct=0;t.phase="В очереди";t.result=""
+                t.state="waiting";t.pct=0;t.phase="В очереди";t.result="";t.render_seconds=None
                 t.chosen_device="";t.measured_assignments.clear();t.eta.reset();t.frames_done=0;t.frames_total=""
             self.output.set(t.dst)
             self.refresh(t)
@@ -1246,7 +1339,7 @@ class App:
     def retryable(self,t):
         return t.state in ("cancelled","stopped","error") and Path(t.src).is_file()
     def reset_for_retry(self,t):
-        t.state="waiting";t.pct=0;t.phase="В очереди";t.result=""
+        t.state="waiting";t.pct=0;t.phase="В очереди";t.result="";t.render_seconds=None
         t.chosen_device="";t.measured_assignments.clear();t.eta.reset();t.frames_done=0;t.frames_total=""
         self.refresh(t)
     def start(self):
@@ -1264,16 +1357,17 @@ class App:
             t.dst=safe_path(t.src,t.dst,self.reserved(t))
         except Exception as e:
             t.state="error";t.phase=str(e);self.refresh(t);self.root.after(1,self.next_task);return
-        self.active=t;self.pause_task=None;t.state="running";t.phase="Подготовка";t.pct=0;t.eta.reset();t.frames_done=0;t.frames_total=""
+        self.active=t;self.pause_task=None;t.render_seconds=None;t.state="running";t.phase="Подготовка";t.pct=0;t.eta.reset();t.frames_done=0;t.frames_total=""
         job=self.core.Job(log=lambda s:self.events.put((t,"log",str(s))),
                     progress=lambda f,s:self.events.put((t,"progress",(f,s))))
         self.job=job
         self.refresh(t);self.buttons()
         def work():
+            started=time.monotonic()
             try:
                 result=job.process(t.src,t.dst,t.mode,t.size,t.codec,sample=t.sample,sharp=t.sharp,
                                     denoise=t.denoise,grain=t.grain,fps_choice=t.fps,device=t.device,assignments=t.assignments)
-                self.events.put((t,"done",str(result or t.dst)))
+                self.events.put((t,"done",(str(result or t.dst),time.monotonic()-started)))
             except self.core.Cancelled:
                 self.events.put((t,"cancel","Остановлено"))
             except Exception as e:
@@ -1305,8 +1399,14 @@ class App:
                     if not self.frame_event(kind,v):return
                     continue
                 if kind=="progress":
-                    f,s=v;t.pct=max(t.pct,min(100,max(0,float(f)*100)));t.phase=str(s)
-                    t.eta.observe(t.pct/100)
+                    f,s=v
+                    if str(s).startswith("DirectML fallback:"):
+                        t.pct=0;t.eta.reset();t.frames_done=0;t.frames_total=""
+                    t.pct=max(t.pct,min(100,max(0,float(f)*100)));t.phase=str(s)
+                    # Sample finished Vulkan batches or encoded DirectML frames,
+                    # not pre-encoder pilot progress.
+                    if "preparing encoder" not in str(s) and (not str(s).startswith("Real-ESRGAN:") or "batch complete" in str(s)):
+                        t.eta.observe(float(f))
                     frames=frame_counts(s)
                     if frames:t.frames_done,t.frames_total=frames
                 elif kind=="log":
@@ -1320,11 +1420,11 @@ class App:
                         if chosen in ("CPU","GPU"):
                             t.chosen_device=chosen
                             if t is self.selected:self.update_badges()
-                    if len(v)<140:t.phase=v
+                    if len(v)<140 and not v.startswith(("AI model:","Actual encoder:","Timing (seconds")):t.phase=v
                 elif kind in ("done","cancel","error"):
                     paused=kind!="done" and t is self.pause_task
                     t.state="waiting" if paused else {"done":"done","cancel":"cancelled","error":"error"}[kind]
-                    if kind=="done":t.result=v;t.pct=100;t.phase="Готово"
+                    if kind=="done":t.result,t.render_seconds=v;t.pct=100;t.phase="Готово"
                     elif paused:
                         t.pct=0;t.phase="В очереди";t.chosen_device="";t.measured_assignments.clear();t.eta.reset();t.frames_done=0;t.frames_total=""
                     else:t.phase=v
@@ -1412,6 +1512,8 @@ class App:
         text=f"{t.pct:.0f}%"
         if t.state=="running" and t.phase not in ("Остановка…","Отмена…"):
             text+="  ·  "+eta_text(t.eta.seconds(t.pct/100))
+        if t.state=="done" and t.render_seconds is not None:
+            text+="  \u2022  "+elapsed_text(t.render_seconds)
         if pct.cget("text")!=tr(text):pct.configure(text=text)
     def refresh(self,t):
         nodes=self.rows.get(id(t))
