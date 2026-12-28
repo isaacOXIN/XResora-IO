@@ -1,0 +1,29 @@
+XResora IO - Third-party software notices
+
+XResora IO invokes separate FFmpeg / ffprobe and Real-ESRGAN executables.
+FFmpeg (GPL v3 build, --enable-gpl --enable-version3):
+  https://ffmpeg.org/
+  License: FFmpeg-GPLv3.txt
+  Exact FFmpeg upstream commit: d1f31a829d018a3d9d46da93480182e565762000
+  Source: https://github.com/FFmpeg/FFmpeg/archive/d1f31a829d018a3d9d46da93480182e565762000.tar.gz
+  Build configuration: FFmpeg-build-configuration.txt
+  BtbN build scripts (repository state on 2025-10-19):
+  https://github.com/BtbN/FFmpeg-Builds/tree/acd33f8caf59ec011c73674c0c6ff4bb80db2587
+  Binaries contain separately licensed third-party libraries; consult build scripts for source versions.
+  Distribution must provide corresponding source as required by GPLv3, including applicable build scripts/dependencies.
+  See https://ffmpeg.org/legal.html
+
+Real-ESRGAN / Real-ESRGAN-ncnn-vulkan:
+  BSD-3-Clause and component-specific notices in included license files.
+  https://github.com/xinntao/Real-ESRGAN
+  https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan
+  Official model / engine distribution: https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.2.5.0
+  https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-windows.zip
+  ncnn: https://github.com/Tencent/ncnn
+  The supplied Microsoft vcomp140.dll is a Visual C++ redistributable runtime component.
+
+Python 3.12.0, Pillow 11.1.0, Tcl/Tk and PyInstaller 6.22.3:
+  See included licenses, https://python.org/, https://python-pillow.org/, https://www.tcl.tk/, https://pyinstaller.org/.
+  PyInstaller is distributed under GPL with a bootloader exception (see COPYING).
+
+XResora IO is an independent project not affiliated with these upstream projects.
