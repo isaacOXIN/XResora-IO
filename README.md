@@ -21,15 +21,15 @@ Original 640×360 versus XResora IO 3840×2160 (24 FPS), synchronized at the sam
 
 **City at night**
 
-![Original vs XResora IO, Car](examples/car-comparison.gif)
+![Original vs XResora IO, Car](car-comparison.gif)
 
-[View full-resolution comparison PNG](examples/car-comparison.png)
+[View full-resolution comparison PNG](car-comparison.png)
 
 **Autumn forest**
 
-![Original vs XResora IO, Fox](examples/fox-comparison.gif)
+![Original vs XResora IO, Fox](fox-comparison.gif)
 
-[View full-resolution comparison PNG](examples/fox-comparison.png)
+[View full-resolution comparison PNG](fox-comparison.png)
 
 ## Download
 
